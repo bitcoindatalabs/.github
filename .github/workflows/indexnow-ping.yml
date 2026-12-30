@@ -1,0 +1,88 @@
+name: Reusable IndexNow Sitemap Ping
+
+on:
+  workflow_call:
+    inputs:
+      host:
+        description: "Canonical hostname (e.g. bitcoindatalabs.org or lightning.bitcoindatalabs.org)"
+        required: true
+        type: string
+      sitemap_url:
+        description: "Full HTTPS URL to the deployed sitemap.xml"
+        required: true
+        type: string
+      key:
+        description: "IndexNow public verification key hosted at https://<host>/<key>.txt"
+        required: false
+        default: "c1c575ab4f82a480d35409877c76f4f1"
+        type: string
+      delay_seconds:
+        description: "Seconds to wait for CDN propagation before fetching sitemap"
+        required: false
+        default: 15
+        type: number
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping IndexNow from deployed sitemap
+        env:
+          IN_HOST: ${{ inputs.host }}
+          IN_SITEMAP: ${{ inputs.sitemap_url }}
+          IN_KEY: ${{ inputs.key }}
+          IN_DELAY: ${{ inputs.delay_seconds }}
+        run: |
+          python3 - << 'PYEOF'
+          import json, os, time, urllib.error, urllib.request, xml.etree.ElementTree as ET
+
+          host = os.environ["IN_HOST"].strip()
+          sitemap = os.environ["IN_SITEMAP"].strip()
+          key = os.environ["IN_KEY"].strip()
+          delay = int(float(os.environ.get("IN_DELAY", "15")))
+          ua = "BitcoinDataLabs-IndexNow/1.0 (+https://bitcoindatalabs.org/)"
+
+          if delay > 0:
+              print(f"Waiting {delay}s for GitHub Pages CDN propagation...")
+              time.sleep(delay)
+
+          req = urllib.request.Request(sitemap, headers={"User-Agent": ua})
+          with urllib.request.urlopen(req, timeout=20) as r:
+              xml_text = r.read().decode("utf-8", errors="replace")
+
+          root = ET.fromstring(xml_text)
+          urls = []
+          for elem in root:
+              if not elem.tag.endswith("url"):
+                  continue
+              for child in elem:
+                  if child.tag.endswith("}loc") or child.tag == "loc":
+                      u = (child.text or "").strip()
+                      if (u.startswith(f"https://{host}/") or u == f"https://{host}") and u not in urls:
+                          urls.append(u)
+
+          print(f"Extracted {len(urls)} URLs for host={host} from {sitemap}")
+          if not urls:
+              raise SystemExit(0)
+
+          payload = json.dumps({
+              "host": host,
+              "key": key,
+              "keyLocation": f"https://{host}/{key}.txt",
+              "urlList": urls,
+          }).encode("utf-8")
+
+          post = urllib.request.Request(
+              "https://api.indexnow.org/indexnow",
+              data=payload,
+              method="POST",
+              headers={"Content-Type": "application/json; charset=utf-8", "User-Agent": ua},
+          )
+          try:
+              with urllib.request.urlopen(post, timeout=25) as r:
+                  print(f"IndexNow accepted {len(urls)} URLs (HTTP {r.status})")
+          except urllib.error.HTTPError as e:
+              body = e.read().decode("utf-8", errors="replace")
+              print(f"IndexNow HTTP {e.code}: {body[:200]}")
+              raise SystemExit(1)
+          PYEOF
